@@ -1,0 +1,2 @@
+nominal_80_coverage_percent,empirical_80_coverage_percent,mean_80_interval_width_kw,nominal_95_coverage_percent,empirical_95_coverage_percent,mean_95_interval_width_kw,test_samples,note
+80.0,77.56,27.93,95.0,92.0,51.25,2589,Empirical validation-residual prediction intervals; not guaranteed confidence bounds.

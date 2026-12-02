@@ -1,7 +1,24 @@
-py -3.12 -m venv .venv 
+# APEMA Local Setup & Execution Commands
+
+# 1. Create and activate Python 3.12 virtual environment (Windows PowerShell)
+py -3.12 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 
-python -m uvicorn backend.main:app --reload
+# 2. Install Python dependencies
+pip install -r requirements.txt
 
+# 3. Run automated backend & energy validation test suite
+.\.venv\Scripts\pytest.exe tests/ -v
+
+# 4. Start FastAPI backend (Terminal 1)
+.\.venv\Scripts\python.exe -m uvicorn backend.main:app --reload --host 127.0.0.1 --port 8000
+
+# 5. Install frontend dependencies and start development server (Terminal 2)
 cd frontend
+npm install
 npm run dev
+
+# 6. Build frontend for production verification
+cd frontend
+npm run lint
+npm run build

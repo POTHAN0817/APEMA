@@ -1,0 +1,7 @@
+model,display_name,split,mae,rmse,mape_percent,smape_percent,r2,zero_or_near_zero_excluded,sample_count,train_seconds
+persistence,Naive Persistence (t-1h),validation,31.789,47.2959,3.1236,3.1374,0.9347,0,2588,0.0
+persistence,Naive Persistence (t-1h),test,30.1276,48.6578,3.0786,3.0879,0.9219,0,2589,0.0
+random_forest,Random Forest (Causal Features),validation,9.8571,15.961,0.9879,0.9902,0.9926,0,2588,7.017
+random_forest,Random Forest (Causal Features),test,8.5835,18.9727,0.9142,0.918,0.9881,0,2589,7.017
+xgboost,XGBoost Regressor,validation,9.5436,14.694,0.9463,0.9476,0.9937,0,2588,11.831
+xgboost,XGBoost Regressor,test,9.4616,19.5592,1.0262,1.024,0.9874,0,2589,11.831

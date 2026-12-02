@@ -10,12 +10,19 @@ Coordinates:
 - Receding horizon execution (1-hour step execution with feedback loop)
 """
 
+import json
 import sys
+import threading
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Any
 import numpy as np
 import pandas as pd
 import joblib
+
+# Module-level caches keyed by (resolved_path, mtime_ns) to avoid repeated disk I/O
+_MODEL_CACHE: Dict[Tuple[str, int], Any] = {}
+_HISTORICAL_CACHE: Dict[Tuple[str, int], Tuple[pd.DataFrame, pd.Series]] = {}
+_CACHE_LOCK = threading.Lock()
 
 # Ensure project root is in Python path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -24,6 +31,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from battery.battery_model import BatteryModel
 from battery.degradation_model import BatteryDegradationModel
+from forecasting.feature_engineering import ADVANCED_FEATURE_COLUMNS, forecast_recursive
 from optimization.apema_optimizer import APEMAOptimizer
 from optimization.apema_modes import APEMA_MODES
 from optimization.degradation_settings import DEGRADATION_COST_PER_KWH
@@ -54,7 +62,8 @@ class RollingHorizonController:
         historical_data_path: Optional[str] = None,
         model_path: Optional[str] = None,
         start_time: Optional[str] = None,
-        terminal_soc: Optional[float] = None
+        terminal_soc: Optional[float] = None,
+        forecast_model_type: str = "random_forest",
     ):
         """
         Initialize the Rolling-Horizon MPC Controller.
@@ -63,8 +72,19 @@ class RollingHorizonController:
             raise ValueError(
                 f"Unknown APEMA mode: {mode}. Must be one of {list(APEMA_MODES.keys())}"
             )
+        if forecast_model_type not in ("random_forest", "xgboost", "rf_advanced"):
+            raise ValueError(
+                f"Unsupported forecast_model_type: {forecast_model_type}. Must be 'random_forest', 'rf_advanced', or 'xgboost'."
+            )
+        if battery_capacity <= 0:
+            raise ValueError("Battery capacity must be positive.")
+        if planning_horizon < 1 or simulation_duration < 1:
+            raise ValueError("Planning horizon and simulation duration must be at least 1 hour.")
+        if time_interval <= 0:
+            raise ValueError("Time interval must be positive.")
 
         self.mode = mode
+        self.forecast_model_type = forecast_model_type
         self.settings = APEMA_MODES[mode]
 
         self.battery_capacity = float(battery_capacity)
@@ -93,11 +113,17 @@ class RollingHorizonController:
             if historical_data_path
             else PROJECT_ROOT / "data" / "processed" / "commercial_demand.csv"
         )
-        self.model_path = (
-            Path(model_path)
-            if model_path
-            else PROJECT_ROOT / "forecasting" / "models" / "demand_model.pkl"
-        )
+        if model_path:
+            self.model_path = Path(model_path)
+        elif forecast_model_type == "xgboost":
+            self.model_path = PROJECT_ROOT / "forecasting" / "models" / "xgboost_demand_model.pkl"
+        elif forecast_model_type == "rf_advanced":
+            self.model_path = PROJECT_ROOT / "forecasting" / "models" / "rf_advanced_model.pkl"
+        else:
+            self.model_path = PROJECT_ROOT / "forecasting" / "models" / "demand_model.pkl"
+
+        self.metadata_path = PROJECT_ROOT / "forecasting" / "models" / "forecasting_metadata.json"
+        self.pattern_stats: Optional[Dict[str, Any]] = None
 
         self.start_time_str = start_time
         self.current_time: Optional[pd.Timestamp] = None
@@ -162,19 +188,44 @@ class RollingHorizonController:
         """
         Load datasets, trained model, and set initial simulation clock.
         """
-        # Load ML forecasting model if available
+        # Load pattern stats if using advanced causal feature model (xgboost or rf_advanced)
+        if self.forecast_model_type in ("xgboost", "rf_advanced") and self.metadata_path.exists():
+            with open(self.metadata_path, "r", encoding="utf-8") as f:
+                meta = json.load(f)
+                self.pattern_stats = meta.get("pattern_stats")
+        else:
+            self.pattern_stats = None
+
+        # Load ML forecasting model if available (cached by resolved path and mtime)
         if self.model_path.exists():
-            self.demand_model = joblib.load(self.model_path)
+            model_key = (str(self.model_path.resolve()), self.model_path.stat().st_mtime_ns)
+            with _CACHE_LOCK:
+                if model_key not in _MODEL_CACHE:
+                    loaded_model = joblib.load(self.model_path)
+                    # Single-row recursive predictions are >10x faster and warning-free with n_jobs=1
+                    if hasattr(loaded_model, "n_jobs"):
+                        loaded_model.n_jobs = 1
+                    _MODEL_CACHE[model_key] = loaded_model
+                self.demand_model = _MODEL_CACHE[model_key]
         else:
             self.demand_model = None
 
-        # Load historical demand data
+        # Load historical demand data (cached by resolved path and mtime)
         if self.historical_data_path.exists():
-            df = pd.read_csv(self.historical_data_path)
-            df["timestamp"] = pd.to_datetime(df["timestamp"])
-            df = df.sort_values("timestamp").reset_index(drop=True)
+            data_key = (
+                str(self.historical_data_path.resolve()),
+                self.historical_data_path.stat().st_mtime_ns,
+            )
+            with _CACHE_LOCK:
+                if data_key not in _HISTORICAL_CACHE:
+                    df = pd.read_csv(self.historical_data_path)
+                    df["timestamp"] = pd.to_datetime(df["timestamp"])
+                    df = df.sort_values("timestamp").reset_index(drop=True)
+                    series = df.set_index("timestamp")["demand"]
+                    _HISTORICAL_CACHE[data_key] = (df, series)
+                df, series = _HISTORICAL_CACHE[data_key]
             self.historical_demand_df = df
-            self.historical_demand_series = df.set_index("timestamp")["demand"]
+            self.historical_demand_series = series
 
             # Establish simulation start time
             if self.start_time_str:
@@ -233,10 +284,13 @@ class RollingHorizonController:
     def get_forecast_window(
         self,
         current_time: pd.Timestamp,
-        previous_demand: float
+        previous_demand: float,
+        past_history: Optional[List[float]] = None,
     ) -> pd.DataFrame:
         """
         Generate dynamic 24-hour forward forecast for demand, solar, and tariff.
+        Supports both legacy Random Forest ('random_forest') and Phase 12
+        causal-feature XGBoost / Random Forest ('xgboost', 'rf_advanced').
         """
         horizon_timestamps = pd.date_range(
             start=current_time,
@@ -246,7 +300,26 @@ class RollingHorizonController:
 
         # 1. Demand Forecast
         predicted_demands = []
-        if self.demand_model is not None:
+        if self.demand_model is not None and self.forecast_model_type in ("xgboost", "rf_advanced"):
+            # Gather causal historical window strictly BEFORE current_time (tau < t)
+            if past_history is not None and len(past_history) > 0:
+                history_buf = list(past_history)
+            elif self.historical_demand_series is not None:
+                prior = self.historical_demand_series[self.historical_demand_series.index < current_time]
+                history_buf = prior.tail(200).astype(float).tolist() if len(prior) > 0 else [float(previous_demand)]
+            else:
+                history_buf = [float(previous_demand)]
+
+            fc_df = forecast_recursive(
+                model=self.demand_model,
+                start_timestamp=current_time,
+                horizon_hours=self.planning_horizon,
+                past_demands=history_buf,
+                pattern_stats=self.pattern_stats,
+                feature_columns=ADVANCED_FEATURE_COLUMNS,
+            )
+            predicted_demands = fc_df["predicted_demand_kw"].astype(float).tolist()
+        elif self.demand_model is not None:
             lag_val = previous_demand
             for ts in horizon_timestamps:
                 features = pd.DataFrame([{
@@ -441,11 +514,21 @@ class RollingHorizonController:
         else:
             previous_demand = 850.0  # Representative commercial office load fallback
 
+        # Build causal history buffer strictly before simulation start (never includes current_time or future)
+        if self.historical_demand_series is not None:
+            prior_series = self.historical_demand_series[self.historical_demand_series.index < self.current_time]
+            causal_history_buffer: List[float] = (
+                prior_series.tail(200).astype(float).tolist() if len(prior_series) > 0 else [previous_demand]
+            )
+        else:
+            causal_history_buffer = [previous_demand]
+
         for step in range(self.simulation_duration):
-            # 1. Obtain dynamic 24h forecast window
+            # 1. Obtain dynamic 24h forecast window using only causal past data
             forecast_df = self.get_forecast_window(
                 current_time=self.current_time,
-                previous_demand=previous_demand
+                previous_demand=previous_demand,
+                past_history=causal_history_buffer,
             )
 
             # 2. Run APEMA MILP optimizer for current window
@@ -471,8 +554,11 @@ class RollingHorizonController:
             step_record["optimization_status"] = "Optimal"
             step_record["optimization_objective"] = round(obj_val, 4)
 
-            # 5. Update previous demand for next forecast iteration
+            # 5. Update causal history for next forecast iteration
             previous_demand = actual_demand
+            causal_history_buffer.append(actual_demand)
+            if len(causal_history_buffer) > 200:
+                causal_history_buffer = causal_history_buffer[-200:]
 
             # 6. Advance clock
             self.advance_time()

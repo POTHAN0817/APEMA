@@ -51,6 +51,7 @@ interface ComparisonRow {
 
 interface RollingHorizonMPCProps {
   apiUrl: string
+  apiStatus?: string
 }
 
 const MODES = [
@@ -61,8 +62,9 @@ const MODES = [
   { id: 'backup_priority', name: 'Backup Priority', desc: 'Reserve storage capacity for resilience' },
 ]
 
-export default function RollingHorizonMPC({ apiUrl }: RollingHorizonMPCProps) {
+export default function RollingHorizonMPC({ apiUrl, apiStatus = 'Connected' }: RollingHorizonMPCProps) {
   const [selectedMode, setSelectedMode] = useState('balanced')
+  const [forecastModel, setForecastModel] = useState('xgboost')
   const [initialSOC, setInitialSOC] = useState(50)
   const [duration, setDuration] = useState(24)
   const [loading, setLoading] = useState(false)
@@ -70,42 +72,97 @@ export default function RollingHorizonMPC({ apiUrl }: RollingHorizonMPCProps) {
   const [summary, setSummary] = useState<RollingOptimizationResponse | null>(null)
   const [hourlyData, setHourlyData] = useState<RollingRow[]>([])
   const [comparison, setComparison] = useState<ComparisonRow[]>([])
+  const [comparisonLoading, setComparisonLoading] = useState(false)
+  const [comparisonError, setComparisonError] = useState('')
+
+  const parseComparisonCsv = (csvText: string): ComparisonRow[] => {
+    const lines = csvText
+      .trim()
+      .split(/\r?\n/)
+      .filter((line) => line.trim().length > 0)
+
+    if (lines.length <= 1) return []
+    const headers = lines[0].split(',')
+    return lines.slice(1).map((line) => {
+      const vals = line.split(',')
+      const item: Record<string, string> = {}
+      headers.forEach((h, i) => {
+        item[h.trim()] = vals[i]?.trim() ?? ''
+      })
+      return {
+        strategy: item.strategy || '',
+        display_name: item.display_name || item.strategy || '',
+        strategy_type: item.strategy_type || '',
+        grid_cost_inr: Number(item.grid_cost_inr || 0),
+        battery_throughput_kwh: Number(item.battery_throughput_kwh || 0),
+        degradation_cost_inr: Number(item.degradation_cost_inr || 0),
+        final_soc_percent: Number(item.final_soc_percent || 0),
+        runtime_seconds: Number(item.runtime_seconds || 0),
+      }
+    })
+  }
 
   // Load benchmark comparison data if available
+  const fetchComparison = async () => {
+    setComparisonLoading(true)
+    setComparisonError('')
+    try {
+      const res = await fetch(`${apiUrl}/results/comparison`)
+      if (!res.ok) {
+        let msg = `Benchmark comparison unavailable (HTTP ${res.status})`
+        try {
+          const errJson = await res.json()
+          if (errJson?.detail) msg = errJson.detail
+        } catch {
+          // keep fallback message
+        }
+        setComparisonError(msg)
+        return
+      }
+
+      const csvText = await res.text()
+      const rows = parseComparisonCsv(csvText)
+      if (rows.length > 0) {
+        setComparison(rows)
+      } else {
+        setComparisonError('Comparison CSV contains no data rows.')
+      }
+    } catch {
+      setComparisonError('Unable to reach backend for benchmark comparison.')
+    } finally {
+      setComparisonLoading(false)
+    }
+  }
+
   useEffect(() => {
-    const fetchComparison = async () => {
+    let active = true
+    const loadInitialComparison = async () => {
       try {
         const res = await fetch(`${apiUrl}/results/comparison`)
-        if (res.ok) {
-          const csvText = await res.text()
-          const lines = csvText.trim().split(/\r?\n/)
-          if (lines.length > 1) {
-            const headers = lines[0].split(',')
-            const rows: ComparisonRow[] = lines.slice(1).map((line) => {
-              const vals = line.split(',')
-              const item: Record<string, string> = {}
-              headers.forEach((h, i) => {
-                item[h.trim()] = vals[i]?.trim() ?? ''
-              })
-              return {
-                strategy: item.strategy || '',
-                display_name: item.display_name || item.strategy || '',
-                strategy_type: item.strategy_type || '',
-                grid_cost_inr: Number(item.grid_cost_inr || 0),
-                battery_throughput_kwh: Number(item.battery_throughput_kwh || 0),
-                degradation_cost_inr: Number(item.degradation_cost_inr || 0),
-                final_soc_percent: Number(item.final_soc_percent || 0),
-                runtime_seconds: Number(item.runtime_seconds || 0),
-              }
-            })
-            setComparison(rows)
-          }
+        if (!active) return
+        if (!res.ok) {
+          setComparisonError(`Benchmark comparison unavailable (HTTP ${res.status})`)
+          return
+        }
+        const csvText = await res.text()
+        if (!active) return
+        const rows = parseComparisonCsv(csvText)
+        if (rows.length > 0) {
+          setComparison(rows)
+          setComparisonError('')
+        } else {
+          setComparisonError('Comparison CSV contains no data rows.')
         }
       } catch {
-        // Comparison not loaded yet; ignore
+        if (active) {
+          setComparisonError('Unable to reach backend for benchmark comparison.')
+        }
       }
     }
-    fetchComparison()
+    void loadInitialComparison()
+    return () => {
+      active = false
+    }
   }, [apiUrl])
 
   // Run Rolling-Horizon MPC Simulation
@@ -121,6 +178,7 @@ export default function RollingHorizonMPC({ apiUrl }: RollingHorizonMPCProps) {
           initial_soc: initialSOC / 100,
           simulation_duration: duration,
           optimization_horizon: 24,
+          forecast_model: forecastModel,
         }),
       })
 
@@ -134,40 +192,57 @@ export default function RollingHorizonMPC({ apiUrl }: RollingHorizonMPCProps) {
 
       // Fetch the hourly CSV results
       const csvResponse = await fetch(`${apiUrl}/results/rolling/${selectedMode}`)
-      if (csvResponse.ok) {
-        const csvText = await csvResponse.text()
-        const lines = csvText.trim().split(/\r?\n/)
-        const headers = lines[0].split(',')
-
-        const rows: RollingRow[] = lines.slice(1).map((line) => {
-          const vals = line.split(',')
-          const obj: Record<string, string> = {}
-          headers.forEach((h, i) => {
-            obj[h.trim()] = vals[i]?.trim() ?? ''
-          })
-          return {
-            step: Number(obj.step),
-            timestamp: obj.timestamp,
-            predicted_demand_kw: Number(obj.predicted_demand_kw),
-            actual_demand_kw: Number(obj.actual_demand_kw),
-            solar_generation_kw: Number(obj.solar_generation_kw),
-            tariff_inr_per_kwh: Number(obj.tariff_inr_per_kwh),
-            grid_import_kw: Number(obj.grid_import_kw),
-            battery_charge_kw: Number(obj.battery_charge_kw),
-            battery_discharge_kw: Number(obj.battery_discharge_kw),
-            battery_energy_kwh: Number(obj.battery_energy_kwh),
-            battery_soc: Number(obj.battery_soc),
-            solar_used_kw: Number(obj.solar_used_kw),
-            solar_curtailment_kw: Number(obj.solar_curtailment_kw),
-            grid_cost_inr: Number(obj.grid_cost_inr),
-            battery_throughput_kwh: Number(obj.battery_throughput_kwh),
-            degradation_cost_inr: Number(obj.degradation_cost_inr),
-            soc_before: Number(obj.soc_before),
-            soc_after: Number(obj.soc_after),
-          }
-        })
-        setHourlyData(rows)
+      if (!csvResponse.ok) {
+        let msg = `Unable to fetch rolling results CSV (HTTP ${csvResponse.status}).`
+        try {
+          const errJson = await csvResponse.json()
+          if (errJson?.detail) msg = errJson.detail
+        } catch {
+          // keep fallback
+        }
+        throw new Error(msg)
       }
+
+      const csvText = await csvResponse.text()
+      const lines = csvText
+        .trim()
+        .split(/\r?\n/)
+        .filter((line) => line.trim().length > 0)
+
+      if (lines.length < 2) {
+        throw new Error('Rolling optimization results CSV is empty.')
+      }
+
+      const headers = lines[0].split(',')
+
+      const rows: RollingRow[] = lines.slice(1).map((line) => {
+        const vals = line.split(',')
+        const obj: Record<string, string> = {}
+        headers.forEach((h, i) => {
+          obj[h.trim()] = vals[i]?.trim() ?? ''
+        })
+        return {
+          step: Number(obj.step || 0),
+          timestamp: obj.timestamp || '',
+          predicted_demand_kw: Number(obj.predicted_demand_kw || 0),
+          actual_demand_kw: Number(obj.actual_demand_kw || 0),
+          solar_generation_kw: Number(obj.solar_generation_kw || 0),
+          tariff_inr_per_kwh: Number(obj.tariff_inr_per_kwh || 0),
+          grid_import_kw: Number(obj.grid_import_kw || 0),
+          battery_charge_kw: Number(obj.battery_charge_kw || 0),
+          battery_discharge_kw: Number(obj.battery_discharge_kw || 0),
+          battery_energy_kwh: Number(obj.battery_energy_kwh || 0),
+          battery_soc: Number(obj.battery_soc || 0),
+          solar_used_kw: Number(obj.solar_used_kw || 0),
+          solar_curtailment_kw: Number(obj.solar_curtailment_kw || 0),
+          grid_cost_inr: Number(obj.grid_cost_inr || 0),
+          battery_throughput_kwh: Number(obj.battery_throughput_kwh || 0),
+          degradation_cost_inr: Number(obj.degradation_cost_inr || 0),
+          soc_before: Number(obj.soc_before || 0),
+          soc_after: Number(obj.soc_after || 0),
+        }
+      })
+      setHourlyData(rows)
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unknown MPC error')
     } finally {
@@ -217,7 +292,7 @@ export default function RollingHorizonMPC({ apiUrl }: RollingHorizonMPCProps) {
           MPC Simulation Configuration
         </h3>
 
-        <div className="grid grid-cols-1 gap-6 md:grid-cols-3">
+        <div className="grid grid-cols-1 gap-6 md:grid-cols-2 xl:grid-cols-4">
           {/* Mode Selector */}
           <div>
             <label className="mb-2 block text-xs font-semibold uppercase tracking-wider text-slate-400">
@@ -233,6 +308,21 @@ export default function RollingHorizonMPC({ apiUrl }: RollingHorizonMPCProps) {
                   {m.name} — {m.desc}
                 </option>
               ))}
+            </select>
+          </div>
+
+          {/* Forecast Model Selector */}
+          <div>
+            <label className="mb-2 block text-xs font-semibold uppercase tracking-wider text-slate-400">
+              Demand Forecaster
+            </label>
+            <select
+              value={forecastModel}
+              onChange={(e) => setForecastModel(e.target.value)}
+              className="w-full rounded-lg border border-slate-700 bg-slate-800 px-4 py-2.5 text-sm font-medium text-slate-100 focus:border-cyan-400 focus:outline-none"
+            >
+              <option value="xgboost">XGBoost (Causal Features)</option>
+              <option value="random_forest">Random Forest (Baseline)</option>
             </select>
           </div>
 
@@ -280,7 +370,7 @@ export default function RollingHorizonMPC({ apiUrl }: RollingHorizonMPCProps) {
         <div className="mt-6 flex flex-col items-start gap-4 sm:flex-row sm:items-center">
           <button
             onClick={runMPC}
-            disabled={loading}
+            disabled={loading || apiStatus === 'Disconnected'}
             className="flex items-center gap-2 rounded-lg bg-cyan-500 px-6 py-3 font-semibold text-slate-950 transition hover:bg-cyan-400 disabled:cursor-not-allowed disabled:opacity-50"
           >
             {loading ? (
@@ -296,13 +386,28 @@ export default function RollingHorizonMPC({ apiUrl }: RollingHorizonMPCProps) {
             )}
           </button>
 
+          {apiStatus === 'Disconnected' && (
+            <span className="text-xs text-amber-400">
+              Backend disconnected — start FastAPI server to run MPC simulation.
+            </span>
+          )}
+
           {error && <span className="text-sm text-red-400">{error}</span>}
         </div>
       </div>
 
       {/* KPI Summary Cards */}
       {summary && (
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-5">
+        <div className="space-y-3">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-semibold uppercase tracking-wider text-cyan-400">
+              MPC Summary — Mode: {summary.mode.replace(/_/g, ' ')}
+            </span>
+            <span className="text-xs text-slate-500">
+              Simulated solar & tariff · Historical demand (BDG2)
+            </span>
+          </div>
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-5">
           <div className="rounded-xl border border-slate-800 bg-slate-900 p-5">
             <p className="text-xs uppercase text-slate-400">Realized Grid Cost</p>
             <h3 className="mt-2 text-2xl font-bold text-green-400">
@@ -342,19 +447,29 @@ export default function RollingHorizonMPC({ apiUrl }: RollingHorizonMPCProps) {
             </h3>
             <p className="mt-1 text-xs text-slate-500">Receding horizon steps solved</p>
           </div>
+          </div>
         </div>
       )}
 
       {/* Benchmark Comparison Table */}
-      {comparison.length > 0 && (
-        <div className="rounded-xl border border-slate-800 bg-slate-900 p-6">
-          <div className="mb-4 flex items-center justify-between">
-            <h3 className="text-lg font-semibold text-white">
-              Benchmark: Rolling-Horizon MPC vs. Static APEMA & Baselines
-            </h3>
+      <div className="rounded-xl border border-slate-800 bg-slate-900 p-6">
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-lg font-semibold text-white">
+            Benchmark: Rolling-Horizon MPC vs. Static APEMA & Baselines
+          </h3>
+          <div className="flex items-center gap-3">
             <span className="text-xs text-slate-400">24-Hour Evaluation Window</span>
+            <button
+              onClick={fetchComparison}
+              disabled={comparisonLoading}
+              className="rounded border border-slate-700 bg-slate-800 px-2.5 py-1 text-xs font-medium text-slate-300 transition hover:bg-slate-700 disabled:opacity-50"
+            >
+              {comparisonLoading ? 'Loading...' : 'Refresh'}
+            </button>
           </div>
+        </div>
 
+        {comparison.length > 0 ? (
           <div className="overflow-x-auto">
             <table className="w-full text-left text-sm text-slate-300">
               <thead className="border-b border-slate-800 bg-slate-800/50 text-xs uppercase text-slate-400">
@@ -396,8 +511,14 @@ export default function RollingHorizonMPC({ apiUrl }: RollingHorizonMPCProps) {
               </tbody>
             </table>
           </div>
-        </div>
-      )}
+        ) : comparisonLoading ? (
+          <p className="text-sm text-slate-400">Loading benchmark comparison data...</p>
+        ) : (
+          <p className="text-sm text-amber-300/90">
+            {comparisonError || 'No benchmark comparison dataset available.'}
+          </p>
+        )}
+      </div>
 
       {/* Visual Charts */}
       {hourlyData.length > 0 && (

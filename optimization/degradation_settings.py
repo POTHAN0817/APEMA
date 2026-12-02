@@ -14,11 +14,12 @@ DEGRADATION_COST_PER_KWH = (
     / (2 * BATTERY_CAPACITY_KWH * ASSUMED_CYCLE_LIFE)
 )
 
-print("APEMA DEGRADATION SETTINGS")
-print("--------------------------")
-print("Battery capacity:", BATTERY_CAPACITY_KWH, "kWh")
-print("Assumed cycle life:", ASSUMED_CYCLE_LIFE)
-print(
-    "Degradation cost per kWh throughput: ₹",
-    round(DEGRADATION_COST_PER_KWH, 4)
-)
+if __name__ == "__main__":
+    print("APEMA DEGRADATION SETTINGS")
+    print("--------------------------")
+    print("Battery capacity:", BATTERY_CAPACITY_KWH, "kWh")
+    print("Assumed cycle life:", ASSUMED_CYCLE_LIFE)
+    print(
+        "Degradation cost per kWh throughput: ₹",
+        round(DEGRADATION_COST_PER_KWH, 4)
+    )

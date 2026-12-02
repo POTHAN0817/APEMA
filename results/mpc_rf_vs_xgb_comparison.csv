@@ -1,0 +1,11 @@
+forecast_model,mode,grid_cost_inr,battery_throughput_kwh,degradation_cost_inr,final_soc_percent,solar_utilization_percent,step1_forecast_mae_kw,runtime_seconds
+random_forest,cost_saving,131162.54,267.21,8.35,43.75,100.0,7.02,32.51
+random_forest,battery_life,131618.54,210.21,131.38,73.75,100.0,7.02,18.12
+random_forest,solar_priority,131162.54,267.21,16.7,43.75,100.0,7.02,27.59
+random_forest,backup_priority,131618.54,210.21,26.28,73.75,100.0,7.02,16.19
+random_forest,balanced,131466.54,229.21,28.65,63.75,100.0,7.02,28.44
+xgboost,cost_saving,131162.54,267.21,8.35,43.75,100.0,7.48,13.85
+xgboost,battery_life,131618.54,210.21,131.38,73.75,100.0,7.48,12.94
+xgboost,solar_priority,131162.54,267.21,16.7,43.75,100.0,7.48,13.33
+xgboost,backup_priority,131618.54,210.21,26.28,73.75,100.0,7.48,15.02
+xgboost,balanced,131466.54,229.21,28.65,63.75,100.0,7.48,10.47
